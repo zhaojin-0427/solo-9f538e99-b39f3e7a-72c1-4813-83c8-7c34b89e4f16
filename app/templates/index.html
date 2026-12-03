@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cg stroke='%23d97706' stroke-width='8' stroke-linecap='round'%3E%3Cpath d='M50 5v15M50 80v15M5 50h15M80 50h15M18 18l11 11M71 71l11 11M82 18L71 29M29 71L18 82'/%3E%3C/g%3E%3Ccircle cx='50' cy='50' r='26' fill='%23d97706'/%3E%3C/svg%3E" />
+  <title>单面展墙 · 窗光直晒核对页</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">☀</span>
+      <div>
+        <h1>单面展墙 · 窗光直晒核对页</h1>
+        <p class="subtitle">矩形光斑匀速移动模型 · 框选挂位 · 直晒时段核对 · 实测校正</p>
+      </div>
+    </div>
+    <div class="version-badge" id="versionBadge" title="当前所有核对与清单使用的现行实测版本">
+      <span class="vb-dot"></span>
+      <span id="versionText">现行实测加载中…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左：墙面图 -->
+    <section class="card wall-card" aria-label="展墙图">
+      <div class="card-head">
+        <h2>展墙图 <span class="muted">（在墙面空白处按住拖动，框选矩形挂位）</span></h2>
+        <div class="wall-controls">
+          <button type="button" class="btn btn-ghost" id="btnPlay">▶ 播放光斑轨迹</button>
+          <input type="range" id="timeScrub" min="0" max="1" step="1" value="0"
+                 aria-label="按时刻拖动查看光斑位置" />
+          <span class="scrub-label" id="scrubLabel">--:--:--</span>
+          <span class="live-badge" id="liveBadge" hidden></span>
+        </div>
+      </div>
+
+      <div class="svg-wrap" id="svgWrap">
+        <svg id="wallSvg" class="wall-svg" viewBox="0 0 800 520"
+             preserveAspectRatio="xMidYMid meet" role="img"
+             aria-label="展墙坐标图，可拖动框选挂位矩形"></svg>
+      </div>
+
+      <div class="legend" id="legend">
+        <span class="legend-item"><i class="sw sw-spot"></i>实测光斑（各测点位置）</span>
+        <span class="legend-item"><i class="sw sw-traj"></i>光斑左上角轨迹</span>
+        <span class="legend-item"><i class="sw sw-sel"></i>本次框选挂位</span>
+        <span class="legend-item"><i class="sw sw-safe"></i>登记且现行实测全程不晒</span>
+        <span class="legend-item"><i class="sw sw-move"></i>登记但需挪（待挪）</span>
+        <span class="legend-note">擦边（仅边线/角点接触）不计为直晒</span>
+      </div>
+    </section>
+
+    <!-- 右：操作面板 -->
+    <aside class="side">
+      <section class="card" id="measureCard">
+        <div class="card-head"><h2>实测录入 / 校正</h2></div>
+        <form id="measureForm" autocomplete="off">
+          <div class="grid-fields">
+            <label>墙宽 (cm)
+              <input type="number" id="wallWidth" min="1" step="1" required />
+            </label>
+            <label>墙高 (cm)
+              <input type="number" id="wallHeight" min="1" step="1" required />
+            </label>
+            <label>光斑宽 (cm)
+              <input type="number" id="spotWidth" min="1" step="1" required />
+            </label>
+            <label>光斑高 (cm)
+              <input type="number" id="spotHeight" min="1" step="1" required />
+            </label>
+          </div>
+
+          <div class="points-head">
+            <span>测点（时刻 / 光斑左上角 X / Y，单位 cm）</span>
+            <button type="button" class="btn btn-mini" id="addPointBtn">＋ 添加测点</button>
+          </div>
+          <div class="points-table-wrap">
+            <table class="points-table">
+              <thead>
+                <tr><th style="width:42%">时刻</th><th>X</th><th>Y</th><th style="width:38px"></th></tr>
+              </thead>
+              <tbody id="pointsBody"></tbody>
+            </table>
+          </div>
+
+          <label class="note-label">校正备注（可选）
+            <input type="text" id="measureNote" maxlength="200" placeholder="例如：午后复核实测，光斑整体下移" />
+          </label>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="submitCorrectBtn">提交校正（整组生效）</button>
+          </div>
+          <div class="msg" id="correctMsg" role="status" aria-live="polite"></div>
+          <p class="hint">
+            相邻测点之间光斑匀速移动，核对只在首末测点之间进行。校正为整组原子提交：
+            数据校验失败或提交异常时<b>继续沿用原实测</b>；提交是毫秒级短事务（SQLite WAL），
+            校正期间另一个浏览器窗口仍可正常查询与试挂。
+          </p>
+        </form>
+      </section>
+
+      <section class="card" id="trialCard">
+        <div class="card-head"><h2>试挂核对</h2></div>
+        <div class="rect-fields">
+          <label>X<input type="number" id="trialX" step="0.1" placeholder="左上角 X" /></label>
+          <label>Y<input type="number" id="trialY" step="0.1" placeholder="左上角 Y" /></label>
+          <label>宽<input type="number" id="trialW" step="0.1" placeholder="宽" /></label>
+          <label>高<input type="number" id="trialH" step="0.1" placeholder="高" /></label>
+          <button type="button" class="btn btn-secondary" id="checkBtn">核对</button>
+        </div>
+        <div id="trialResult" class="trial-result">
+          <p class="placeholder">在左侧墙面图上拖出矩形，或直接填写坐标后点「核对」。</p>
+        </div>
+        <div class="register-row">
+          <input type="text" id="regName" maxlength="40" placeholder="挂位名称，如：A-03（留空自动命名）" />
+          <button type="button" class="btn btn-success" id="registerBtn" disabled>登记挂位</button>
+        </div>
+        <div class="msg" id="registerMsg" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card card-tomove" id="tomoveCard">
+        <div class="card-head">
+          <h2>待挪清单 <span class="muted" id="tomoveVersion"></span></h2>
+          <span class="count-badge" id="tomoveCount">–</span>
+        </div>
+        <div id="tomoveList" class="move-list"></div>
+        <p class="hint">清单按<b>同一份现行实测</b>从全部原登记中实时算出；需要挪的位置附直晒时段。
+          原登记一律保留，校正不会删除或改写登记记录。</p>
+      </section>
+
+      <section class="card" id="registeredCard">
+        <div class="card-head"><h2>已登记挂位 <span class="muted" id="regCount"></span></h2></div>
+        <div id="positionList" class="pos-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>核对模型：相邻测点间对光斑左上角做匀速线性插值 · 仅核对首末测点区间 · 矩形严格相交（正面积），擦边不计</span>
+    <span>数据：SQLite（实测集版本 + 测点 + 挂位）· Flask · Docker Compose</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

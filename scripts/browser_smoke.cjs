@@ -75,6 +75,10 @@ async function dragRect(page, x0, y0, x1, y1) {
       if (!/favicon\.ico|Failed to load resource.*favicon/i.test(t)) consoleErrors.push(t);
     }
   });
+  // 帘控“开始新班”使用 window.confirm，自动接受。
+  page.on("dialog", async (d) => {
+    try { await d.accept(); } catch (_) {}
+  });
 
   try {
     await page.goto(BASE + "/", { waitUntil: "networkidle", timeout: 30000 });
@@ -151,9 +155,14 @@ async function dragRect(page, x0, y0, x1, y1) {
     const correctMsg = await page.textContent("#correctMsg");
     check("网页提交校正成功并切换 v2", /校正已生效/.test(correctMsg) && /v2/.test(correctMsg),
       correctMsg.replace(/\s+/g, " ").trim().slice(0, 120));
+    // 成功提示在 loadState 完成前就出现，必须等清单内容真正按 v2 重渲染（不能只等计数非“–”，
+    // 因为首屏 v1 加载后计数已是 “0”）。
     await page.waitForFunction(
-      () => document.getElementById("tomoveCount").textContent !== "–",
-      { timeout: 10000 }
+      () => {
+        const t = document.getElementById("tomoveList").textContent;
+        return t.includes("挂位 A-01 · 右下") && t.includes("09:50:00");
+      },
+      { timeout: 15000 }
     );
     const tomoveText = await page.textContent("#tomoveList");
     const tomoveCount = await page.textContent("#tomoveCount");
@@ -189,6 +198,90 @@ async function dragRect(page, x0, y0, x1, y1) {
     await page.waitForTimeout(500);
     const halo = await page.locator("#layerPositions .highlight-halo").count();
     check("点「在图上定位」出现蓝色高亮 halo", halo >= 1, `halo=${halo}`);
+    await page.screenshot({ path: path.join(SHOT_DIR, "ui-5-locate-halo.png"), fullPage: true });
+
+    // 6.5) 帘控排表 UI：v2 下只保护 A-01 -> 最优单块 09:50–10:20
+    await page.locator("#curtainCard").scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => document.querySelectorAll("#curPosPicker input[type=checkbox]").length >= 3,
+      { timeout: 10000 });
+    await page.uncheck('#curPosPicker input[value="2"]'); // A-02 左上（v2 仍不晒）
+    await page.uncheck('#curPosPicker input[value="3"]'); // B1（09:56:40 起晒，本轮不选）
+    await page.check('#curPosPicker input[value="1"]');   // A-01
+    await page.fill("#curNow", "09:00:00");
+    await page.fill("#curMaxCloses", "3");
+    await page.fill("#curGapMin", "5");
+    await page.click("#curPlanBtn");
+    await page.waitForSelector("#curPlanResult .cur-action-table", { timeout: 15000 });
+    const curtainText1 = await page.textContent("#curPlanResult");
+    check("帘控排表：A-01 排出 09:50:00–10:20:00、剩余合帘 30 分、1 次",
+      curtainText1.includes("09:50:00") && curtainText1.includes("10:20:00") &&
+      curtainText1.includes("30 分 0 秒") && curtainText1.includes("本次新增合帘"),
+      curtainText1.replace(/\s+/g, " ").trim().slice(0, 160));
+    check("帘控时间轴 SVG 与动作徽标渲染",
+      await page.locator("#curTimelineFull svg.cur-timeline").count() === 1 &&
+      await page.locator("#curPlanResult .act-badge.act-close").count() === 1 &&
+      await page.locator("#curPlanResult .act-badge.act-open").count() === 1);
+    const badge1 = await page.textContent("#curPlanBadge");
+    check("排表徽标显示「排表 #N 现行」", /排表 #\d+ 现行/.test(badge1), badge1.trim());
+
+    // 6.6) 记录实际合帘 09:50 -> 10:00 续排：按实际帘态只建议 10:20 开帘
+    await page.selectOption("#curEventKind", "close");
+    await page.fill("#curEventT", "09:50:00");
+    await page.fill("#curEventNote", "浏览器走查实际合帘");
+    await page.click("#curEventForm button[type=submit]");
+    await page.waitForFunction(
+      () => document.getElementById("curVerifyMsg").textContent.includes("已记录"),
+      { timeout: 10000 }
+    );
+    // 芯片可能先由事件响应即时更新、再由总览刷新；显式等目标态。
+    await page.waitForFunction(
+      () => {
+        const t = document.getElementById("curDerivedChip").textContent;
+        return t.includes("已合帘") && t.includes("已用合帘 1");
+      },
+      { timeout: 10000 }
+    );
+    const chipText = await page.textContent("#curDerivedChip");
+    check("记录实际合帘后推导帘态=已合帘、已用 1 次、最近开帘为空",
+      chipText.includes("已合帘") && chipText.includes("已用合帘 1"), chipText.trim());
+    await page.fill("#curNow", "10:00:00");
+    await page.click("#curPlanBtn");
+    await page.waitForFunction(
+      () => document.querySelector("#curPlanResult .csc-main .csc-v") &&
+        document.querySelector("#curPlanResult .csc-main .csc-v").textContent.includes("20 分"),
+      { timeout: 15000 }
+    );
+    const contText = await page.textContent("#curPlanResult");
+    const firstAction = await page.textContent("#curPlanResult .cur-action-table tbody tr:first-child");
+    check("10:00 续排：剩余合帘 20 分、不新增合帘，首动作 10:20 开帘",
+      contText.includes("20 分 0 秒") && /开帘/.test(firstAction) && firstAction.includes("10:20:00"),
+      firstAction.replace(/\s+/g, " ").trim());
+
+    // 6.7) 新班重置 -> 次数上限 0 的冲突面板
+    await page.click("#curResetBtn");
+    await page.waitForFunction(
+      () => document.getElementById("curVerifyMsg").textContent.includes("已开始新班"),
+      { timeout: 10000 }
+    );
+    await page.fill("#curNow", "09:00:00");
+    await page.fill("#curMaxCloses", "0");
+    await page.click("#curPlanBtn");
+    await page.waitForSelector("#curPlanResult .cur-conflict", { timeout: 15000 });
+    const conflictText = await page.textContent("#curPlanResult");
+    check("次数为 0 排不出时显示结构化冲突（中文标签 + 错误码 + 明细）",
+      conflictText.includes("排不出表") && conflictText.includes("合帘次数不足") &&
+      conflictText.includes("上限 0 次") && conflictText.includes("NO_CLOSE_BUDGET") &&
+      conflictText.includes("本班合帘次数已用完"),
+      conflictText.replace(/\s+/g, " ").trim().slice(0, 160));
+
+    // 6.8) 恢复参数重新生成主表演示并截图（侧栏面板 + 全宽时间轴）
+    await page.fill("#curMaxCloses", "3");
+    await page.click("#curPlanBtn");
+    await page.waitForSelector("#curPlanResult .cur-action-table", { timeout: 15000 });
+    await page.waitForSelector("#curTimelineFull svg.cur-timeline", { timeout: 10000 });
+    await page.locator("#curtainCard").screenshot({ path: path.join(SHOT_DIR, "ui-6-curtain-panel.png") });
+    await page.locator("#curtainTimelineCard").screenshot({ path: path.join(SHOT_DIR, "ui-7-curtain-timeline.png") });
+    check("帘控面板与全宽时间轴截图已保存", true);
 
     // 7) 另一窗口视角：新开页面直接查待挪（模拟另一窗口并发可见同一份现行实测）
     const page2 = await browser.newPage({ viewport: { width: 1200, height: 800 } });

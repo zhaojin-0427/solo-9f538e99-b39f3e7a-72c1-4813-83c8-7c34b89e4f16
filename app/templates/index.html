@@ -12,8 +12,8 @@
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">☀</span>
       <div>
-        <h1>单面展墙 · 窗光直晒核对页</h1>
-        <p class="subtitle">矩形光斑匀速移动模型 · 框选挂位 · 直晒时段核对 · 实测校正</p>
+        <h1>单面展墙 · 窗光直晒核对与帘控排表页</h1>
+        <p class="subtitle">矩形光斑匀速移动模型 · 框选挂位 · 直晒时段核对 · 实测校正 · 值班员合帘/开帘最优排表</p>
       </div>
     </div>
     <div class="version-badge" id="versionBadge" title="当前所有核对与清单使用的现行实测版本">
@@ -89,6 +89,12 @@
             <input type="text" id="measureNote" maxlength="200" placeholder="例如：午后复核实测，光斑整体下移" />
           </label>
 
+          <div class="demo-fill-row">
+            <span class="muted">演示数据：</span>
+            <button type="button" class="btn btn-mini" id="fillV2Btn">填入 v2 右下轨迹（A-01 晒 09:50–10:20）</button>
+            <button type="button" class="btn btn-mini" id="fillV3Btn">填入 v3 双窗轨迹（帘控拆分演示）</button>
+          </div>
+
           <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="submitCorrectBtn">提交校正（整组生效）</button>
           </div>
@@ -130,6 +136,64 @@
           原登记一律保留，校正不会删除或改写登记记录。</p>
       </section>
 
+      <section class="card card-curtain" id="curtainCard" aria-label="帘控排表">
+        <div class="card-head">
+          <h2>帘控排表 <span class="muted">值班员 · 合帘挡直晒，无晒时留自然光</span></h2>
+          <span class="plan-status-badge ps-none" id="curPlanBadge">未排表</span>
+        </div>
+
+        <div class="cur-block">
+          <div class="cur-label"><span class="cur-step">①</span> 选择要保护的<b>已登记挂位</b>（可多选；默认全选）</div>
+          <div class="cur-picker" id="curPosPicker"></div>
+        </div>
+
+        <div class="cur-grid">
+          <label>② 当前时刻（实测时钟）
+            <input type="time" step="1" id="curNow" value="09:00:00" />
+          </label>
+          <label>本班最多合帘（次）
+            <input type="number" id="curMaxCloses" min="0" max="500" step="1" value="3" />
+          </label>
+          <label>开帘后再合帘至少间隔（分钟）
+            <input type="number" id="curGapMin" min="0" step="1" value="5" />
+          </label>
+        </div>
+        <div class="cur-quick-row">
+          <button type="button" class="btn btn-mini" id="curNowFirstBtn">⏱ 定位首测点</button>
+          <button type="button" class="btn btn-mini" id="curNowLastBtn">⏱ 定位末测点</button>
+          <span class="cur-derived-chip" id="curDerivedChip" title="由实际开合记录按时序推导"></span>
+        </div>
+
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary cur-plan-btn" id="curPlanBtn">③ 生成排表（按现行实测，剩余合帘最短）</button>
+        </div>
+        <div class="msg" id="curPlanMsg" role="status" aria-live="polite"></div>
+        <div id="curPlanResult" class="cur-plan-result"></div>
+
+        <div class="cur-block cur-events-block">
+          <div class="cur-label cur-events-head">
+            <span><span class="cur-step">④</span> 实际开合记录（按时序）</span>
+            <button type="button" class="btn btn-mini" id="curVerifyBtn">🔍 展示前核对依据</button>
+          </div>
+          <form id="curEventForm" class="cur-event-form" autocomplete="off">
+            <select id="curEventKind" aria-label="实际动作">
+              <option value="close">合帘（挡晒）</option>
+              <option value="open">开帘（采光）</option>
+            </select>
+            <input type="time" step="1" id="curEventT" aria-label="开合时刻" title="开合发生的实测时钟时刻" />
+            <input type="text" id="curEventNote" maxlength="100" placeholder="备注（可选）" />
+            <button type="submit" class="btn btn-secondary">记录</button>
+          </form>
+          <div class="msg" id="curVerifyMsg" role="status" aria-live="polite"></div>
+          <div id="curEventList" class="cur-event-list"></div>
+          <div class="cur-event-foot">
+            <button type="button" class="btn btn-link danger-link" id="curResetBtn">♻ 开始新班（清空帘控记录与排表）</button>
+          </div>
+          <p class="hint">续排以<b>实际帘态</b>与<b>最近开帘时刻</b>为准，已用合帘次数照扣；
+            校正实测或新增开合记录后，旧表会被标为「待重排」。记录保存在同一 SQLite 卷。</p>
+        </div>
+      </section>
+
       <section class="card" id="registeredCard">
         <div class="card-head"><h2>已登记挂位 <span class="muted" id="regCount"></span></h2></div>
         <div id="positionList" class="pos-list"></div>
@@ -137,11 +201,22 @@
     </aside>
   </main>
 
+  <div class="cur-tl-page" id="curtainTimelineCard" hidden>
+    <section class="card" aria-label="帘控排表时间轴">
+      <div class="card-head">
+        <h2>帘控排表时间轴 <span class="muted" id="curTimelineTitle"></span></h2>
+        <span class="muted">红带＝所选挂位直晒并集（必须遮挡）；蓝/紫块＝合帘区间；圆点＝实际开合记录</span>
+      </div>
+      <div id="curTimelineFull"></div>
+    </section>
+  </div>
+
   <footer class="footer">
     <span>核对模型：相邻测点间对光斑左上角做匀速线性插值 · 仅核对首末测点区间 · 矩形严格相交（正面积），擦边不计</span>
     <span>数据：SQLite（实测集版本 + 测点 + 挂位）· Flask · Docker Compose</span>
   </footer>
 
   <script src="/static/app.js"></script>
+  <script src="/static/curtain.js"></script>
 </body>
 </html>

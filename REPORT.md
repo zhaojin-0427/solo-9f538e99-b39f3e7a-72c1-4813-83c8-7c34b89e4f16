@@ -170,3 +170,186 @@ NODE_PATH=<playwright-node_modules> BASE_URL=http://127.0.0.1:8000 node scripts/
 ```
 
 手工体验主线：打开页面即见 v1 演示数据 → 在墙图中部拖框（约 150,120 到 230,180）看到 `09:06:40–10:13:20` 且不能登记 → 改框右下角 `(300,180,80×60)` 核对通过并登记 → 在右侧校正表把 5 行测点改成报告 2.5 的 v2 数据并提交 → 待挪清单出现 A-01 `09:50:00–10:20:00` → 故意把两行时刻改成相同值提交，看到失败提示且页面仍是 v2。
+
+---
+
+# 第二阶段交付：值班员帘控排表（合帘挡晒 · 最短合帘时长）
+
+- 交付日期：2026-12-03（在第一阶段「窗光直晒核对页」同一工程上增量开发，未破坏既有 24 例与 24 步走查）
+- 工作目录：`/workspace`；新增 `app/curtain.py`、`app/curtain_routes.py`、`app/static/curtain.js`、`tests/test_curtain.py`、`scripts/curtain_flow.py`、截图 `docs/screenshots/05、06`；改动 `app/db.py`（两张帘控表＋助手）、`app/routes.py`（校正后标记旧表待重排）、`app/__init__.py`（注册蓝图）、`templates/index.html`、`static/app.js`（加载钩子）、`static/styles.css`、`tests/test_api.py`、`README.md`。
+- 运行方式不变：`docker compose up --build` → <http://localhost:8000>，从展墙页「帘控排表」面板演示；数据仍在命名卷 `wall-data`（`/app/data/wall.db`）。
+
+## 6. 本阶段需求逐条落实
+
+| 题面要求 | 落实情况 |
+| --- | --- |
+| 挡住纸本展品直晒，没晒到时尽量留自然光 | 排表以**所选挂位直晒时段并集**为必须合帘区间；目标函数为**剩余合帘总时长最小**。DP 优先在合规间隙拆分合帘块（开帘采光），实测 v2 A-01 单窗最优即精确覆盖 09:50–10:20（1800s，零多余合帘）；v3 双窗在额度/冷却允许时拆成两块（37 分 9 秒＝直晒并集），对比“一整块”1 小时 5 分 43 秒省下 28 分 34 秒采光 |
+| 展墙页选要保护的已登记挂位 | 帘控面板多选框来自 `GET /api/positions` 全部已登记挂位（含坐标/尺寸/现行晒况标签），默认全选；后端按 id 去重、校验存在性与数量（≤200），每个挂位用**现行实测**经 `geom.analyze` 重算时段 |
+| 填当前时刻、本班最多合帘几次、开帘后至少多久才能再合帘 | 表单三项＋快捷定位首/末测点；API `POST /api/curtain/plans {position_ids, now, max_closes, min_open_gap(秒)}`，服务端严格校验（时刻须在首末测点之间、次数为 0–500 整数、间隔 0–7 天有限数），前端分钟输入 ×60 |
+| 班从首测点开始，帘已开，可立即合帘 | 无实际记录时按初始开态处理，第一块合帘不受冷却约束（引擎 `anchor_cooldown=False`）；时间轴与所有时段统一在 `[t_first,t_last]` 实测时钟上 |
+| 按现行实测排到末测点，覆盖所选挂位余下所有直晒 | 需求并集裁剪到 `[now, t_last]`（“余下”）；结果含每个所选挂位的完整时段明细与并集片段；独立 `validate_plan` 复核每个片段都被合帘块覆盖，否则引擎自我报错不入库 |
+| 剩余合帘总时长最短 | 分组 DP 求精确最优（非贪心）：`dp[k][i]` 枚举末块起点，成本＝块跨度，冷却作为边界约束；300 组随机小实例与暴力枚举最优逐一相等（`tests/test_curtain.py::TestDpAgainstBruteForce`） |
+| 按时序记下实际开合 | `curtain_events` 流水表＋`POST /api/curtain/events`（kind/t/note，时刻限班次区间）；前端表单记录后即时更新推导芯片与列表；记录按 `(t,id)` 排序 |
+| 续排按实际帘态和最近开帘时刻算，已用次数照扣 | `derive_actual` 扫描流水得 `state(open/closed)`、`used_closes`（每条 close 计数，重复记录也照扣）、`last_open_t/last_close_t`；排表锚点只取 `t≤now` 的记录；OPEN 态首合受“最近开帘＋间隔”约束；CLOSED 态枚举“正在进行的实际合帘块”免费延续前缀（该次 close 已计用过），剩余预算 `max_closes-used_closes` |
+| 排不出就说明冲突 | 不可行返回 **409 `SCHEDULE_CONFLICT`**＋结构化 `conflicts`：`NO_CLOSE_BUDGET`（上限 0/次数用尽仍有晒）、`BUDGET_EXCEEDED`（已用超上限）、`COOLDOWN_FIRST_CLOSE`（冷却窗内起晒，附 `earliest_close_t`/`shortfall_seconds`）、`UNSOLVABLE`；前端红色冲突面板逐条中文说明＋错误码；冲突不写排表行 |
+| 排表期间仍可校正和记实际开合 | 全部走现有 SQLite WAL＋短事务与多线程 Flask/Gunicorn；校正/记录接口与排表接口独立；实测 948 请求并发校正/查询 0 锁错误，另做 12 并发“记录＋排表＋总览”×4 并发校正混合负载 0 错误 |
+| 展示前核对实测与开合记录，依据变了旧表标待重排 | 排表存 `basis_version` 与开合记录 SHA1 指纹；校正成功事务后把所有 current 排表置 `stale`（带 v1→v2 原因）；新增事件把最新排表置 `stale`；`POST /api/curtain/verify-basis` 实时比对并落标记；`GET /overview` 返回 `basis_check`；前端红徽“#N 待重排”＋横幅＋「按最新依据续排」 |
+| 记录存入现有 SQLite 卷 | 两张新表建在同一 `WALL_DB`（容器内 `/app/data/wall.db`，命名卷 `wall-data`）；`CREATE TABLE IF NOT EXISTS` 幂等，旧卷启动自动补表；API 测试用同库重建 app 验证帘控数据恢复 |
+| Docker Compose 启动、从展墙页演示 | compose/Dockerfile 无需新增依赖（新模块都在 `app/` 与 `app/static/` 内，随 `COPY app ./app` 入镜像）；compose YAML、healthcheck、入口脚本校验通过；沙箱无 docker 守护进程，改用**与 Dockerfile CMD 完全相同的 Gunicorn 参数**＋真实 Chromium 完成端到端验证（见第 8 节限制） |
+| 收尾核对、试跑关键流程、说明成果/实测/待补 | 本报告第 7、8 节；测试与走查脚本均可复现 |
+
+## 7. 实现要点
+
+### 7.1 排表引擎 `app/curtain.py`（纯 Python，可独立单测）
+
+- 需求：`union_demand` 复用 `geom.merge_intervals` 对多个挂位时段取并集；`clip_intervals` 裁剪到剩余锚点区间。
+- 状态：`ActualState`＋`derive_actual(events, as_of=None)`；`events_signature` 取记录指纹。
+- 优化：`_best_partition` 对片段做至多 `budget` 块的 DP（O(K·m²)，K≤min(上限, 片段数)，服务端上限 500），
+  同成本优先块数少；`solve_schedule` 分 OPEN（初始豁免／真实开帘冷却锚点）与 CLOSED（枚举实际块前缀 p=0..m，
+  p=0 表示立即开帘采光）两条路径，候选按 `(剩余总成本, 新增块数, -p)` 取最优。
+- 输出：`blocks`（planned / actual_active，含起止标签、块时长、剩余时长、覆盖片段）、
+  `actions`（带序号、合/开、时刻、中文依据、是否消耗次数）、`summary`（最短合帘总时长、计划合帘数、
+  剩余预算、直晒合计、`forced_extra_closed`、相对一整块的 `natural_light_saved`）、`protected` 逐挂位时段。
+- 防护：`validate_plan` 独立复核覆盖/次数/冷却；引擎自检失败转 `ScheduleConflict`，不会把非法表入库。
+
+### 7.2 后端 `app/curtain_routes.py` + `app/db.py`
+
+- 6 个端点（见 README API 表）；参数错误统一 400＋`errors[]`，冲突 409；JSON 中文不转义。
+- `curtain_plans.result_json` 存完整引擎输出；`GET /overview` 一次返回记录、推导态、最新表（含实时 `basis_check`）。
+- `routes.correct` 在原子切换版本成功后调用 `mark_curtain_plans_stale`（失败仅记日志，不影响校正主流程）；
+  事件写入后调用 `mark_latest_curtain_plan_stale`；`reset_curtain_data` 单事务清空两张帘控表。
+
+### 7.3 前端 `templates/index.html` + `static/curtain.js` + `styles.css`
+
+- 右侧新增「帘控排表」卡片：挂位多选、三项参数、快捷时刻、推导芯片、生成按钮、摘要 chips、动作表、
+  逐挂位时段 `<details>`、冲突面板、待重排横幅、实际记录表单与流水、核对/新班按钮。
+- 页面下方新增**全宽帘控时间轴卡片**（原生 SVG，viewBox 780×196，随宽度缩放，窄屏横向滚动）：
+  测点刻度、当前时刻虚线、直晒并集红带、计划合帘蓝块（合＝实心蓝点／开＝空心点）、
+  实际延续紫虚线块、实际记录红/绿「合/开」圆点，均带 `<title>` 悬停说明与图例。
+- 校正表单新增「填入 v2 / v3 演示数据」按钮；`app.js` 在 `loadPositions/loadState` 增加
+  `renderCurtainPicker/loadCurtainOverview` 钩子（typeof 守卫，curtain.js 后加载也安全）。
+- 事件提交后芯片先用响应里的 `derived` 即时更新，再拉总览；记录时刻自动对齐当前时刻输入。
+- 新增样式沿用暖纸/靛蓝帘控主色，含 stale 脉冲、冲突码标签、响应式（≤560px 表单/芯片重排）。
+
+### 7.4 演示数据设计（评审可复现）
+
+- v2（既有校正示例）：A-01 单窗 `09:50:00–10:20:00`，适合讲清“精确覆盖、最少合帘”。
+- v3（本阶段新增，页面一键填入）：轨迹两次进入 A-01 作用区，得到两段窗
+  `09:14:17–09:25:43` 与 `09:54:17–10:20:00`，间隙 1714.3s；同一组数据可演示
+  「额度足、间隔 0 → 两块最优（37 分 9 秒）」与「间隔 1800s → 冷却强制合并（1 小时 5 分 43 秒，多合 28 分 34 秒）」。
+
+## 8. 实测结果（均为本沙箱真实执行）
+
+### 8.1 自动化测试
+
+命令：`python3 -m unittest discover -s tests`（Python 3.11.2，Flask 3.0.3；先以 get-pip 引导 pip 并 `--user` 安装依赖）
+
+```
+Ran 58 tests in 0.236s
+OK
+```
+
+- `tests/test_geom.py` 14 例（基线，全保留）。
+- `tests/test_curtain.py` 24 例：状态推导/指纹、并集裁剪、单窗精确覆盖、三窗全拆、
+  K=2 最优拆分（与暴力枚举对照）、冷却边界（等于间隔可拆、小于强制合并）、
+  次数 0/超用/照扣、真实开帘锚点冷却冲突与满足、CLOSED 续排三种形态（晒中开在段末、
+  间隙立即开再合、零预算一直合到末段兜底）、v2/v3 真实几何场景，以及 **300 组随机实例
+  DP 成本＝暴力最优且通过 `validate_plan`**。
+- `tests/test_api.py` 20 例：原 10 例基线流程不变；新增 `CurtainApiTest` 10 例（独立临时库＋
+  patch `get_db_path`）覆盖空总览、v1 空表、7 类参数 400、v2 校正自动 stale、v2 A-01 精确表、
+  事件记录与 10:00 续排（0 新增合帘/剩余 1200s）、409 两类冲突码与最早合帘时刻、
+  verify-basis 一致→变化标记、V3 双窗拆分与冷却合并、同库重建持久化、reset 只清帘控数据。
+- `node --check app/static/app.js app/static/curtain.js scripts/browser_smoke.cjs` 全部通过；
+  `python3 -m compileall app tests scripts wsgi.py` 通过。
+
+### 8.2 HTTP 关键流程（真实运行服务）
+
+- 新增 `scripts/curtain_flow.py`，对全新库服务（`WALL_DB=/tmp/curtainflow/wall.db PORT=8020 python3 wsgi.py`）：
+
+```
+== 帘控排表关键流程走查：http://127.0.0.1:8020 ==
+  26 步全部 ✅（页面含帘控面板/curtain.js、空总览、v1 无需合帘、v2 校正旧表 stale、
+  A-01 09:50–10:20/1800s/1 次、动作序列、实际合帘记录、10:00 续排剩 20 分且只建议 10:20 开、
+  reset、NO_CLOSE_BUDGET 409、COOLDOWN_FIRST_CLOSE 最早 10:18、verify 一致/变化、
+  V3 双窗 09:14:17+09:54:17/37 分 9 秒、30 分间隔强制合并多合 28 分 34 秒、历史、参数 400）
+== 结果：26 通过 / 0 失败 ==
+```
+
+- 基线 `scripts/http_flow.py` 对全新库 8010 实例回归：**24 通过 / 0 失败**（含 v2 待挪 A-01/B1、
+  无效校正沿用 v2、原登记保留等），证明增量未破坏既有功能。
+- 并发 `scripts/concurrency_check.py`（8011 全新库，948 请求：4 写线程 40 次有效校正＋穿插失败校正，
+  12 读线程 300 轮核对/状态/待挪）：
+
+```
+持续 2.08s；校正成功 40 次；核对请求 300 次；总请求 948
+延迟 p50=25.2 p95=51.5 p99=120.7 max=204.6 ms；最终 v41；错误 0；自洽性异常 0
+```
+
+  每次校正后的帘控 stale 标记 UPDATE 未引入锁错误。
+- 额外混合负载（`/tmp/curtaindev/mixed_load.py`，未入交付）：12 线程各发
+  事件＋排表＋总览，另 4 线程并发校正，**12/12 成功、0 错误、0.15s**；落库 12 条事件
+  （6 合 6 开，推导 open/used=6）、12 张排表、版本 v41→v45。
+- Dockerfile 同款 Gunicorn（`gunicorn -w 1 -k gthread --threads 8 -b 127.0.0.1:8012 wsgi:app`，
+  独立库）：`/api/health` 200、帘控排表 200；`WALL_DB=... python -m app.db` 幂等初始化，
+  `sqlite_master` 含 `curtain_events/curtain_plans` 等 6 张表且旧库可重复执行。
+- `docker-compose.yml` 经 PyYAML 解析（服务 `wall-check`、`8000:8000`、卷 `wall-data:/app/data`、
+  healthcheck 齐备）；`docker-entrypoint.sh` 通过 `sh -n`/`bash -n`；Dockerfile 关键 COPY/CMD 齐备。
+
+### 8.3 真实浏览器走查（Playwright 1.49 + Chromium 131 / build 1148，无头）
+
+扩展 `scripts/browser_smoke.cjs` 新增 7 组帘控断言后，对全新 8013 实例（v1 种子）完整跑通：
+
+```
+26/26 通过；页面脚本错误 0，控制台错误 2
+```
+
+控制台 2 条 4xx 是脚本**故意触发**的负向流程（重复时刻校正 400、次数 0 排表 409），
+页面均正确显示错误/冲突，无未捕获异常。帘控段覆盖：面板与 3 个挂位复选框渲染、
+只选 A-01 排出 `09:50–10:20 / 30 分 / 1 次`、时间轴 SVG 与合/开徽标、徽标「排表 #N 现行」、
+记录 09:50 合帘后芯片「已合帘·已用合帘 1」、10:00 续排首行动作 `10:20 开帘` 且主指标「20 分 0 秒」、
+新班重置后上限 0 弹出含 `NO_CLOSE_BUDGET` 的结构化冲突、恢复参数重排并截图；
+原 19 项（拖框核对、登记闸门、v2 校正、失败沿用、定位 halo、第二窗口）全部仍通过。
+
+截图（已放入 `docs/screenshots/`，文泉驿正黑中文渲染正常）：
+
+- `05-curtain-panel-v2.png`：帘控面板全要素（选择器、参数、推导芯片、摘要、动作表、记录区）；
+- `06-curtain-timeline-v2.png`：全宽时间轴（红带/蓝块/当前线/刻度/图例精确对齐）；
+- 浏览器脚本另在 `/tmp/pwui/shots4/` 留存 `ui-1..ui-7` 全流程截图（未全部入库）。
+
+> 沙箱默认无 Chromium 系统库与中文字体：本次按第一阶段同样办法，把 Debian bookworm 的
+> 76 个 deb（含 nss/atk/gbm 等 17 个直接缺失库及递归依赖、fonts-wqy-zenhei）解包到
+> `/tmp/chromelibs/root`，以 `LD_LIBRARY_PATH` 启动浏览器；这些私有库与 Playwright 均在
+> `/tmp`，**未写入交付目录、未改系统**；应用本身与容器镜像不依赖它们（容器内是 python:3.12-slim
+> 运行 Flask，浏览器只在评审者机器上）。
+
+## 9. 未完成项与环境限制（如实说明）
+
+1. **本沙箱仍无 `docker`/`docker compose` 可执行文件与 daemon（无 root）**，未字面执行
+   `docker compose up --build`；已用以下等价手段覆盖容器路径：compose/Dockerfile/入口静态校验、
+   `python -m app.db` 建表（含新表幂等迁移）、**与 Dockerfile CMD 逐字相同的 Gunicorn 参数**
+   启动并通过 health/排表/并发，以及真实 Chromium 端到端走查。在有 Docker 与 PyPI 网络的机器上
+   `docker compose up --build` 应可直接启动；本阶段**未新增任何 pip 依赖**，镜像构建内容仅多了
+   随 `COPY app ./app` 进入的 `curtain.py/curtain_routes.py` 与 `static/curtain.js`。
+2. 产品范围按题面收敛，刻意未做：登录/多用户与权限；多面墙/多套帘或分挂位独立帘；
+   跨日/真实墙钟时区（当前时刻与事件时刻统一使用实测 `HH:MM:SS` 时钟，限定首末测点区间）；
+   开合记录的编辑/删除（流水按追加设计，可用「开始新班」清空）；实际动作与计划动作的逐条
+   符合度打分（依据核对目前到版本＋指纹级，页面并排展示动作表与记录供人工核对）；
+   排表导出/打印；帘控相关的容器化浏览器 CI。
+3. DP 在极端输入（数百片段×500 次上限）下复杂度上界为 O(K·m²)，当前服务端把次数上限封到 500、
+   测点数 ≤500，演示数据规模 m≪10；若未来接长班次需再做贪心/图优化。
+4. 按惯例本次**未执行 git commit**（用户未要求）；工作区保持基线归档后的改动状态，
+   `__pycache__`、`*.db*` 由 `.gitignore` 排除。新增/修改文件清单见本次收尾核对输出。
+
+## 10. 复现命令（帘控部分）
+
+```bash
+python3 -m unittest discover -s tests -v          # 58 例
+WALL_DB=/tmp/curtainflow/wall.db PORT=8020 python3 wsgi.py &
+python3 scripts/curtain_flow.py --base http://127.0.0.1:8020   # 26/26
+WALL_DB=/tmp/wallui/w.db PORT=8013 python3 wsgi.py &
+NODE_PATH=/tmp/pwui/node_modules \
+LD_LIBRARY_PATH=/tmp/chromelibs/root/usr/lib/x86_64-linux-gnu:/tmp/chromelibs/root/lib/x86_64-linux-gnu:... \
+BASE_URL=http://127.0.0.1:8013 node scripts/browser_smoke.cjs  # 26/26（无浏览器环境时脚本退出码 2 明确提示）
+docker compose up --build                          # 目标环境（本沙箱无 docker）
+```
+

@@ -8,6 +8,11 @@
 - 登记闸门：**只收按入账时现行实测全程不晒的位置**，晒到的位置返回 422 且不入库；
 - **校正**整组提交新实测，原子切换版本；校验/提交失败则**沿用原实测**，历史实测集保留；
 - **待挪清单**按**同一份现行实测**从全部原登记实时派生，列出需要挪的位置与直晒时段，**原登记保留**；
+- **帘控排表（值班员）**：在展墙页勾选要保护的已登记挂位，填当前时刻、本班最多合帘次数、
+  开帘后再合帘的最小间隔；引擎按现行实测取所选挂位直晒时段的**并集**，在次数/冷却约束下
+  求**剩余合帘总时长最短**的开合序列（能拆则拆、短间隙被冷却强制合并）；可按时序记录实际
+  开合，续排按**实际帘态 + 最近开帘时刻 + 已用次数照扣**计算；排不出返回 409 与结构化冲突；
+  实测校正或新增开合记录后旧表自动/核对标记为**待重排**；帘控记录与排表同样存入 `wall-data` 卷；
 - 校正提交是 SQLite WAL 短事务，**提交期间另一窗口仍可查询/试挂**；
 - 技术栈：Flask + 原生 SVG/JS 单页 + SQLite + Docker Compose。
 
@@ -56,6 +61,21 @@ gunicorn -w 1 -k gthread --threads 8 -b 0.0.0.0:8000 wsgi:app
 4. **待挪清单**实时列出当前现行实测下被晒的已登记位置及时段；点「在图上定位」
    高亮，点「以此位试挂核对」可把该矩形载入试挂面板调整。
 5. 顶栏版本徽标显示现行实测版本，点击可手动刷新。
+6. **帘控排表**面板（待挪清单下方）：
+   - 在挂位多选框中勾选本轮要保护的已登记挂位（默认全选；带「现行有直晒」红标者即待保护对象）；
+   - 填**当前时刻**（实测时钟，默认首测点 09:00:00，可用「定位首/末测点」快捷填入）、
+     **本班最多合帘次数**、**开帘后再合帘至少间隔（分钟）**，点「生成排表」；
+   - 结果含：剩余合帘总时长（最短目标值）、本次新增合帘次数、已用/上限、直晒并集时长、
+     因约束多合的时长、相比“一整块连续合帘”省下的采光时间、动作表（时刻＋合/开＋依据）、
+     每个所选挂位的直晒时段，以及页面下方的**全宽帘控时间轴**（红带＝直晒并集，蓝块＝计划
+     合帘，紫虚线块＝正在延续的实际合帘，红/绿圆点＝实际合/开记录，蓝虚线＝当前时刻）；
+   - 在「实际开合记录」里按时间逐条登记真实动作（时刻默认与当前时刻联动）；记录后推导芯片
+     立即显示当前帘态与已用次数，点「生成排表」即按实际状态**续排**；
+   - 点「🔍 展示前核对依据」比对排表快照的实测版本与开合记录指纹；校正实测或新增记录后，
+     最新排表会自动出现「待重排」红徽与横幅，横幅内「按最新依据续排」一键重算；
+   - 「♻ 开始新班」清空帘控记录与排表（实测校正与挂位登记保留），便于重复演示。
+   - 实测表单下方有「填入 v2 右下轨迹 / v3 双窗轨迹」两个演示数据按钮，一键回填后提交校正，
+     即可分别演示单窗 30 分钟排表与双窗拆分/冷却合并。
 
 ## 核对算法
 
@@ -79,6 +99,40 @@ g3 = (hy+hh) - Sy > 0     g4 = (Sy+H) - hy > 0
 剔除浮点噪声）。各段区间映射回时间后合并相接/相交段，得到最终直晒时段。
 仅首末测点之间参与计算。
 
+## 帘控排表算法（`app/curtain.py`，无框架依赖、可独立测试）
+
+一套帘（开＝采光，合＝挡晒），任一所选挂位正被直晒时帘必须合。先把每个所选挂位的
+直晒时段（上面的权威几何结果）取**并集**并合并，再裁剪到续排锚点 `[当前时刻, 末测点]`，
+得到有序、互不相交的直晒片段 `P[0..m-1]`。
+
+- 一个合帘块覆盖若干**连续**片段，成本＝块结束−块开始（合帘时长）；把相邻片段拆成两块
+  会少合“两段间隙”那么久，但多消耗 1 次合帘。
+- 约束：计划新增合帘数 ≤ `max_closes − 已记录实际合帘数`（已用次数照扣）；
+  一次开帘到下一次合帘的间隔必须 ≥ `min_open_gap`（故短间隙处的拆分被禁止，只能合并）；
+  班初始帘已开且**首次合帘可立即进行**（无实际记录时第一块不受冷却限制）。
+- 求解：对片段分组做 `O(K·m²)` 动态规划（`dp[k][i]` 覆盖前 i 个片段用 k 块的最小成本，
+  带父指针重建动作），冷却作为拆分边界/外部锚点约束；当前实际帘态为“合”时，枚举由
+  正在进行的实际合帘块免费延续覆盖的前缀长度，取全局最小剩余合帘时长。
+- 结果再经独立复核（覆盖完整性、次数预算、全部开→合冷却转换）才落库。
+- 不可行抛 `ScheduleConflict`，API 返回 **409 `SCHEDULE_CONFLICT`** 与结构化
+  `conflicts[{code,message,details}]`：`NO_CLOSE_BUDGET`（次数耗尽仍有直晒）、
+  `BUDGET_EXCEEDED`（已用次数超过本班上限）、`COOLDOWN_FIRST_CLOSE`（最近开帘后的
+  冷却窗内就有直晒，附最早可合时刻与缺口秒数）、`UNSOLVABLE`。
+- 续排锚点只采用 `t ≤ 当前时刻` 的实际记录推导帘态/已用次数/最近开帘时刻；完整流水仍参与
+  排表依据指纹（SHA1）核对。排表行保存 `basis_version` 与 `basis_events_sig`；校正成功会把
+  所有 current 排表置 `stale`，新增开合记录把最新排表置 `stale`，`/verify-basis` 可再核对。
+
+演示数据可复现的两组场景：
+
+- **v2 校正**（README 校正示例同一组）：种子 A-01 `[280,180,100×70]` 直晒
+  **09:50:00–10:20:00（1800s）**；`now=09:00、上限 3、间隔 5 分钟` → 1 个块、合帘 30 分。
+- **v3 双窗校正**（页面「填入 v3 双窗轨迹」或 `scripts/curtain_flow.py` 内置）：测点
+  `(09:00,(60,60))→(09:20,(200,200))→(09:40,(60,60))→(10:00,(200,200))→(10:20,(300,220))`，
+  A-01 得两段直晒 **09:14:17–09:25:43（685.7s）** 与 **09:54:17–10:20:00（1542.9s）**，
+  段间间隙 1714.3s（约 28 分 34 秒）。`上限 3、间隔 0` → 拆成 2 块、总合帘 37 分 9 秒
+  （等于直晒并集）；`间隔 30 分钟(1800s)` → 拆分边界不满足冷却，被迫合并为
+  **09:14:17–10:20:00（1 小时 5 分 43 秒）**，多合 28 分 34 秒。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -91,9 +145,16 @@ g3 = (hy+hh) - Sy > 0     g4 = (Sy+H) - hy > 0
 | POST | `/api/positions` | 登记挂位 `{name,x,y,w,h}`；晒位返回 `422 SUNLIT_REJECTED` |
 | GET | `/api/positions` | 全部登记 + 按现行实测实时计算的核对结果 |
 | GET | `/api/tomove` | 待挪清单（现行实测下 `sunlit=true` 的登记 + 时段） |
-| POST | `/api/correct` | 提交校正实测（整组校验 + 原子切换版本） |
+| POST | `/api/correct` | 提交校正实测（整组校验 + 原子切换版本）；成功后把帘控旧表标待重排 |
+| GET | `/api/curtain/overview` | 帘控总览：开合记录、推导帘态/已用次数/最近开帘、最新排表、依据核对 |
+| POST | `/api/curtain/plans` | 生成/续排 `{position_ids, now, max_closes, min_open_gap(秒)}` → 最优排表；冲突 409 |
+| GET | `/api/curtain/plans` | 排表历史（含摘要与状态） |
+| POST | `/api/curtain/events` | 记录实际开合 `{kind:"open\|close", t, note?}`；返回推导帘态 |
+| POST | `/api/curtain/verify-basis` | 展示前核对实测版本 + 开合指纹；依据变化则把最新表标 `stale` |
+| POST | `/api/curtain/reset` | 开始新班：清空帘控记录与排表（实测/挂位保留） |
 
-时刻字段接受 `"09:00:00"`、`"09:00"` 或数字秒数（如 `32400`）。
+时刻字段接受 `"09:00:00"`、`"09:00"` 或数字秒数（如 `32400`）；帘控的 `now` 与事件时刻
+必须落在首末测点区间内，`min_open_gap` 单位为秒（页面按分钟输入 ×60）。
 校正/登记的矩形必须完整落在墙内；测点至少 2 个、时刻严格递增、尺寸为正有限数。
 
 ### 校正请求示例
@@ -124,19 +185,33 @@ curl -s -X POST http://localhost:8000/api/correct \
 - `measurement_points`：属于某个实测集的测点（`seq,t,t_label,x,y`）。
 - `positions`：挂位登记（名称、矩形、`meas_version` 入账时的实测版本、登记时间）；
   校正不修改本表，待挪状态由查询时按现行实测派生。
+- `curtain_events`：值班员实际开合流水（`kind=open/close`、与测点同轴的 `t/t_label`、备注、
+  写入时间），按时序 `(t,id)` 推导帘态、已用合帘次数与最近开帘时刻。
+- `curtain_plans`：每次生成/续排一张表（参数、所选挂位 id JSON、排表时实测版本
+  `basis_version`、开合记录指纹 `basis_events_sig`、`status=current/stale`、`stale_reason`、
+  引擎完整结果 `result_json`）；校正或新记录使依据变化时置 `stale`（待重排），历史表保留。
 
 连接启用 `PRAGMA journal_mode=WAL`、`busy_timeout=8000`、外键开启；
-写事务仅包含插入与标记切换，毫秒级完成。
+建表用 `CREATE TABLE IF NOT EXISTS`，旧卷启动时自动补上帘控两张表，无需迁移脚本。
 
 ## 测试与走查
 
 ```bash
-python3 -m unittest discover -s tests -v     # 几何 14 例 + API 流程 10 例
+python3 -m unittest discover -s tests -v     # 几何 14 + 帘控引擎 24 + API 流程 20 = 58 例
 python3 scripts/http_flow.py --base http://127.0.0.1:8010   # 对运行中的服务走 24 步关键流程
+python3 scripts/curtain_flow.py --base http://127.0.0.1:8020 # 帘控 26 步：排表/续排/冲突/待重排/V3 双窗
 python3 scripts/concurrency_check.py --base http://127.0.0.1:8011  # 948 请求并发校正/查询
-node --check app/static/app.js               # 前端语法检查
-# 可选：真实 Chromium 走查（需自行 npm i playwright 并 npx playwright install chromium）
+node --check app/static/app.js && node --check app/static/curtain.js   # 前端语法检查
+# 可选：真实 Chromium 走查（需自行 npm i playwright 并 npx playwright install chromium；
+# 沙箱缺系统库时可把 Debian bookworm 依赖解包到 /tmp 并 export LD_LIBRARY_PATH）
 # NODE_PATH=/path/to/node_modules BASE_URL=http://127.0.0.1:8013 node scripts/browser_smoke.cjs
+```
+
+帘控主体验证命令（全新库）：
+
+```bash
+WALL_DB=/tmp/curtainflow/wall.db PORT=8020 python3 wsgi.py &
+python3 scripts/curtain_flow.py --base http://127.0.0.1:8020
 ```
 
 实测输出与交付核对见 **[REPORT.md](REPORT.md)**。
@@ -148,13 +223,15 @@ node --check app/static/app.js               # 前端语法检查
 ├── app/
 │   ├── __init__.py        # Flask 工厂
 │   ├── geom.py            # 时间解析 + 匀速插值 + 严格相交时段算法
-│   ├── db.py              # SQLite schema / WAL / 种子 / 原子校正
-│   ├── routes.py          # 页面与 JSON API、校验、登记闸门
+│   ├── curtain.py         # 帘控排表引擎：并集需求 + 次数/冷却约束 DP + 冲突
+│   ├── db.py              # SQLite schema / WAL / 种子 / 原子校正 / 帘控表与助手
+│   ├── routes.py          # 页面与核对/登记/校正 JSON API（校正后标记帘控旧表 stale）
+│   ├── curtain_routes.py  # 帘控 JSON API（overview/plans/events/verify/reset）
 │   ├── templates/index.html
-│   └── static/{app.js,styles.css}
-├── tests/                 # test_geom.py / test_api.py（24 例）
-├── scripts/               # http_flow.py / concurrency_check.py / browser_smoke.cjs
-├── docs/screenshots/      # 真实浏览器走查截图（含中文渲染）
+│   └── static/{app.js,curtain.js,styles.css}
+├── tests/                 # test_geom.py(14) / test_curtain.py(24) / test_api.py(20)
+├── scripts/               # http_flow.py / curtain_flow.py / concurrency_check.py / browser_smoke.cjs
+├── docs/screenshots/      # 真实浏览器走查截图（含 05 帘控面板、06 帘控时间轴）
 ├── wsgi.py                # Gunicorn/Flask 入口
 ├── Dockerfile
 ├── docker-compose.yml
@@ -163,3 +240,18 @@ node --check app/static/app.js               # 前端语法检查
 ├── README.md
 └── REPORT.md              # 实现内容、实测结果与未完成项
 ```
+
+## 帘控演示主线（Docker Compose 启动后）
+
+`docker compose up --build` → 打开 <http://localhost:8000>：
+
+1. 在校正面板点「填入 v2 右下轨迹（A-01 晒 09:50–10:20）」→「提交校正」，顶栏变 v2、待挪清单出现 A-01；
+2. 在「帘控排表」勾选 A-01，当前时刻 `09:00:00`、最多合帘 `3` 次、间隔 `5` 分钟 →「生成排表」：
+   动作表 `09:50 合帘 / 10:20 开帘`，剩余合帘 **30 分 0 秒 / 1 次**，下方全宽时间轴红蓝对齐；
+3. 实际记录 `09:50:00 合帘`，把当前时刻改为 `10:00:00` 再「生成排表」：按实际帘态续排，
+   新增合帘 `0` 次、剩余合帘 `20 分`，建议 `10:20 开帘`，已用次数照扣；
+4. 点「填入 v3 双窗轨迹」并提交校正（旧表自动标「待重排」）；帘控参数改间隔 `30` 分钟后排表：
+   两段直晒间隙仅 28 分 34 秒，冷却禁止拆分，最优解合并为 `09:14:17–10:20:00` 一块；
+   间隔改 `0`、上限 `3` 则拆成两块、总合帘 37 分 9 秒；
+5. 把上限改成 `0` 且无剩余次数时点生成，页面给出 409 冲突面板（`NO_CLOSE_BUDGET` 等中文原因与错误码）；
+6. 点「🔍 展示前核对依据」核对实测版本与开合指纹；所有记录在命名卷 `wall-data` 中，重启容器不丢。

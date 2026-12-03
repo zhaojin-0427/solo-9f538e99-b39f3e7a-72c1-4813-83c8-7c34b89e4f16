@@ -648,6 +648,7 @@ async function loadPositions() {
   positions = r.positions;
   renderLists();
   renderPositionsLayer();
+  if (typeof renderCurtainPicker === "function") renderCurtainPicker();
 }
 
 async function loadState() {
@@ -660,6 +661,7 @@ async function loadState() {
   renderWall();
   await loadPositions();
   if (trial) runCheck();
+  if (typeof loadCurtainOverview === "function") loadCurtainOverview();
 }
 
 $("versionBadge").addEventListener("click", async () => {

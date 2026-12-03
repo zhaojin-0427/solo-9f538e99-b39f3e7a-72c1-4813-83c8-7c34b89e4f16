@@ -28,6 +28,8 @@ def create_app(db_path: str | None = None) -> Flask:
     init_db(db_path)
 
     from .routes import bp
+    from .curtain_routes import curtain_bp
 
     app.register_blueprint(bp)
+    app.register_blueprint(curtain_bp)
     return app

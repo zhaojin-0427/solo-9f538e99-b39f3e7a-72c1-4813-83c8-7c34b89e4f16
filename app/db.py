@@ -67,6 +67,38 @@ CREATE INDEX IF NOT EXISTS idx_measurement_sets_active
     ON measurement_sets(is_active);
 CREATE INDEX IF NOT EXISTS idx_positions_version
     ON positions(meas_version);
+
+-- 帘控值班功能：实际开合记录（时序流水，append-only 语义）。
+CREATE TABLE IF NOT EXISTS curtain_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT    NOT NULL CHECK (kind IN ('open', 'close')),
+    t           REAL    NOT NULL,                    -- 实测时钟秒数（与测点同一时间轴）
+    t_label     TEXT    NOT NULL,
+    note        TEXT    NOT NULL DEFAULT '',
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now','localtime'))
+);
+
+-- 帘控排表：每次“生成/续排”落一行；result_json 为引擎完整输出。
+-- status='stale' 即“待重排”：实测版本或开合依据在排表后发生变化。
+CREATE TABLE IF NOT EXISTS curtain_plans (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at            TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now','localtime')),
+    now_t                 REAL    NOT NULL,
+    now_label             TEXT    NOT NULL,
+    max_closes            INTEGER NOT NULL CHECK (max_closes >= 0),
+    min_open_gap          REAL    NOT NULL CHECK (min_open_gap >= 0),
+    position_ids          TEXT    NOT NULL,          -- JSON 数组：所选已登记挂位 id
+    basis_version         INTEGER NOT NULL,          -- 排表时现行实测版本
+    basis_events_sig      TEXT    NOT NULL DEFAULT '',-- 排表时开合记录指纹
+    status                TEXT    NOT NULL DEFAULT 'current'
+                          CHECK (status IN ('current', 'stale')),
+    stale_reason          TEXT    NOT NULL DEFAULT '',
+    result_json           TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_curtain_events_t ON curtain_events(t, id);
+CREATE INDEX IF NOT EXISTS idx_curtain_plans_id ON curtain_plans(id DESC);
+CREATE INDEX IF NOT EXISTS idx_curtain_plans_status ON curtain_plans(status);
 """
 
 # 初始演示实测（v1）：400×260cm 展墙，120×80cm 光斑，
@@ -265,6 +297,130 @@ def insert_correction(
         conn.execute("UPDATE measurement_sets SET is_active = 1 WHERE id = ?", (set_id,))
         conn.execute("COMMIT")
         return set_id
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+# --------------------------------------------------------------------------- #
+# 帘控：实际开合记录 + 排表
+# --------------------------------------------------------------------------- #
+
+
+def list_curtain_events(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """全部实际开合记录，按时序 (t, id) 升序。"""
+    rows = conn.execute(
+        "SELECT * FROM curtain_events ORDER BY t ASC, id ASC"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def insert_curtain_event(
+    conn: sqlite3.Connection, kind: str, t: float, t_label: str, note: str = ""
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO curtain_events (kind, t, t_label, note)
+        VALUES (?, ?, ?, ?)
+        """,
+        (kind, t, t_label, note[:100]),
+    )
+    return int(cur.lastrowid)
+
+
+def insert_curtain_plan(
+    conn: sqlite3.Connection,
+    *,
+    now_t: float,
+    now_label: str,
+    max_closes: int,
+    min_open_gap: float,
+    position_ids: list[int],
+    basis_version: int,
+    basis_events_sig: str,
+    result_json: str,
+) -> int:
+    import json
+
+    cur = conn.execute(
+        """
+        INSERT INTO curtain_plans
+            (now_t, now_label, max_closes, min_open_gap, position_ids,
+             basis_version, basis_events_sig, status, stale_reason, result_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'current', '', ?)
+        """,
+        (
+            now_t,
+            now_label,
+            max_closes,
+            min_open_gap,
+            json.dumps(position_ids, ensure_ascii=False),
+            basis_version,
+            basis_events_sig,
+            result_json,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def get_latest_curtain_plan(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM curtain_plans ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def list_curtain_plans(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, created_at, now_t, now_label, max_closes, min_open_gap, "
+        "position_ids, basis_version, basis_events_sig, status, stale_reason "
+        "FROM curtain_plans ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_curtain_plans_stale(conn: sqlite3.Connection, reason: str) -> int:
+    """把所有仍为 current 的排表标为待重排（实测依据变化时调用）。返回更新行数。"""
+    cur = conn.execute(
+        "UPDATE curtain_plans SET status = 'stale', stale_reason = ? "
+        "WHERE status = 'current'",
+        (reason[:200],),
+    )
+    return int(cur.rowcount)
+
+
+def mark_latest_curtain_plan_stale(conn: sqlite3.Connection, reason: str) -> int:
+    """只把最新一张排表标为待重排（新增实际开合记录后调用）。"""
+    row = conn.execute("SELECT MAX(id) AS mid FROM curtain_plans").fetchone()
+    mid = row["mid"] if row else None
+    if mid is None:
+        return 0
+    cur = conn.execute(
+        "UPDATE curtain_plans SET status = 'stale', stale_reason = ? "
+        "WHERE id = ? AND status = 'current'",
+        (reason[:200], mid),
+    )
+    return int(cur.rowcount)
+
+
+def set_curtain_plan_status(
+    conn: sqlite3.Connection, plan_id: int, status: str, reason: str = ""
+) -> None:
+    conn.execute(
+        "UPDATE curtain_plans SET status = ?, stale_reason = ? WHERE id = ?",
+        (status, reason[:200], plan_id),
+    )
+
+
+def reset_curtain_data(conn: sqlite3.Connection) -> dict[str, int]:
+    """开始新班：清空帘控开合记录与排表（实测与挂位不动）。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        ev = conn.execute("DELETE FROM curtain_events").rowcount
+        pl = conn.execute("DELETE FROM curtain_plans").rowcount
+        conn.execute("COMMIT")
+        return {"events_deleted": int(ev or 0), "plans_deleted": int(pl or 0)}
     except Exception:
         conn.execute("ROLLBACK")
         raise

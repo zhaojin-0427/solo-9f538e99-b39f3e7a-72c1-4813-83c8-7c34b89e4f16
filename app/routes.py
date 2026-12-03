@@ -299,6 +299,15 @@ def correct():
             active_after["set"]["version"],
             len(points),
         )
+        # 实测依据变化：所有帘控排表标记为“待重排”（排表/记录仍保留可查）。
+        try:
+            db.mark_curtain_plans_stale(
+                conn,
+                f"现行实测已由 v{version_before} 切换为 v{active_after['set']['version']}，"
+                "帘控排表依据变化，旧表待重排",
+            )
+        except Exception:  # 帘控表不存在等环境问题不应影响校正主流程
+            logger.exception("标记帘控排表待重排失败")
         return _ok(
             {
                 "message": f"校正已生效，现行实测切换为 v{active_after['set']['version']}；历史实测集保留。",

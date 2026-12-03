@@ -1,0 +1,28 @@
+services:
+  wall-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wall-suncheck:latest
+    container_name: wall-suncheck
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷中，容器重建后实测校正与登记仍然保留
+      WALL_DB: /app/data/wall.db
+    volumes:
+      - wall-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4); sys.exit(0 if r.status==200 else 1)"
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 6s
+
+volumes:
+  wall-data:

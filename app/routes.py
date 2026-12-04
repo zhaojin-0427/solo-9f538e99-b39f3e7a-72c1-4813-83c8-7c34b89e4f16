@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import math
 import logging
 from typing import Any
 
 from flask import Blueprint, jsonify, render_template, request
 
-from . import db
-from .geom import Rect, analyze, format_clock, parse_time, TimeParseError
+from . import db, scheduler
+from .geom import (
+    Rect,
+    analyze,
+    format_clock,
+    format_duration,
+    parse_time,
+    TimeParseError,
+)
 
 logger = logging.getLogger("wallcheck")
 bp = Blueprint("wall", __name__)
 
 MAX_POINTS = 500
 MAX_NAME_LEN = 40
+MAX_SCHEDULE_POSITIONS = 200
 NUM_LIMIT = 1_000_000.0
 BOUND_EPS = 1e-6
+TIME_EPS = 1e-6
 
 
 # --------------------------------------------------------------------------- #
@@ -487,6 +497,416 @@ def tomove_list():
                 "note": "清单按当前现行实测实时计算；原登记全部保留，未做删除或改写。",
             }
         )
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# 值班排帘：实际开合记录 + 排帘表
+# --------------------------------------------------------------------------- #
+
+
+def _event_payload(e: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": e["id"],
+        "t": e["t"],
+        "t_label": format_clock(e["t"]),
+        "action": e["action"],
+        "action_label": "合帘" if e["action"] == "close" else "开帘",
+        "created_at": e["created_at"],
+    }
+
+
+def _shift_range(active: dict[str, Any]) -> tuple[float, float]:
+    pts = active["points"]
+    return float(pts[0]["t"]), float(pts[-1]["t"])
+
+
+def _derived_state_payload(events: list[dict[str, Any]], now: float) -> dict[str, Any]:
+    st = scheduler.derive_curtain_state(events, now)
+    return {
+        "now": round(now, 6),
+        "now_label": format_clock(now),
+        "closed_now": st["closed_now"],
+        "state_label": "合帘中" if st["closed_now"] else "开帘中",
+        "last_open_t": st["last_open_t"],
+        "last_open_label": format_clock(st["last_open_t"]) if st["last_open_t"] is not None else "（班首初始开态）",
+        "used_closes": st["used_closes"],
+        "events_counted": st["events_counted"],
+    }
+
+
+def _parse_now_in_shift(
+    data: dict[str, Any], t_first: float, t_end: float, errors: list[str]
+) -> float | None:
+    try:
+        now = parse_time(data.get("now"))
+    except TimeParseError as exc:
+        errors.append(f"当前时刻无效：{exc}")
+        return None
+    if now < t_first - TIME_EPS or now > t_end + TIME_EPS:
+        errors.append(
+            f"当前时刻 {format_clock(now)} 不在本班区间 "
+            f"{format_clock(t_first)}–{format_clock(t_end)} 内"
+        )
+        return None
+    return min(max(now, t_first), t_end)
+
+
+@bp.get("/api/curtain/events")
+def list_curtain_events():
+    """实际开合记录列表；带 ``?now=`` 时一并给出该时刻的推导帘态。"""
+    conn = db.connect()
+    try:
+        active = _active_context(conn)
+        t_first, t_end = _shift_range(active)
+        events = db.list_events(conn)
+        payload: dict[str, Any] = {
+            "events": [_event_payload(e) for e in events],
+            "range": {
+                "start": t_first,
+                "end": t_end,
+                "start_label": format_clock(t_first),
+                "end_label": format_clock(t_end),
+            },
+            "used_closes_total": sum(1 for e in events if e["action"] == "close"),
+        }
+        now_arg = request.args.get("now")
+        if now_arg:
+            try:
+                now = parse_time(now_arg)
+            except TimeParseError as exc:
+                return _fail(f"now 参数无效：{exc}", status=400)
+            payload["derived"] = _derived_state_payload(events, now)
+        return _ok(payload)
+    finally:
+        conn.close()
+
+
+@bp.post("/api/curtain/events")
+def record_curtain_event():
+    """按时序登记一条实际开合。首条须为合帘（班首帘已开），之后开/合交替。"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _fail("请求体必须是 JSON 对象", status=400)
+
+    action = data.get("action")
+    if action not in ("open", "close"):
+        return _fail("action 必须是 open（开帘）或 close（合帘）", status=400)
+    try:
+        t = parse_time(data.get("t", data.get("time")))
+    except TimeParseError as exc:
+        return _fail(f"时刻无效：{exc}", status=400)
+
+    conn = db.connect()
+    try:
+        active = _active_context(conn)
+        t_first, t_end = _shift_range(active)
+        if t < t_first - TIME_EPS or t > t_end + TIME_EPS:
+            return _fail(
+                f"开合时刻 {format_clock(t)} 不在本班区间 "
+                f"{format_clock(t_first)}–{format_clock(t_end)} 内",
+                status=400,
+            )
+        t = min(max(t, t_first), t_end)
+
+        try:
+            event_id = db.append_event_checked(conn, t, action)
+        except ValueError as exc:
+            # 交替/时序校验在写事务内完成，双击与并发也不会写坏记录
+            return _fail(str(exc), status=409)
+        except Exception as exc:
+            logger.exception("开合记录写入失败")
+            return _fail(f"开合记录写入失败：{exc}", status=500)
+        logger.info("记录实际%s @ %s（#%s）", "合帘" if action == "close" else "开帘", format_clock(t), event_id)
+        return _ok(
+            {
+                "message": f"已记录：{format_clock(t)} {'合帘' if action == 'close' else '开帘'}。",
+                "event": _event_payload(
+                    {"id": event_id, "t": t, "action": action, "created_at": None}
+                ),
+                "events": [_event_payload(e) for e in db.list_events(conn)],
+            },
+            status=201,
+        )
+    finally:
+        conn.close()
+
+
+@bp.delete("/api/curtain/events")
+def clear_curtain_events():
+    """清空全部实际开合记录（换班/演示重置）。已有排帘表会因依据变化转为待重排。"""
+    conn = db.connect()
+    try:
+        removed = db.clear_events(conn)
+        logger.info("清空实际开合记录 %d 条", removed)
+        return _ok({"message": f"已清空 {removed} 条实际开合记录。", "removed": removed})
+    finally:
+        conn.close()
+
+
+def _parse_schedule_request(
+    data: dict[str, Any],
+) -> tuple[list[int], int | None, float | None, list[str]]:
+    errors: list[str] = []
+
+    raw_ids = data.get("position_ids")
+    ids: list[int] = []
+    if not isinstance(raw_ids, list) or not raw_ids:
+        errors.append("请选择至少一个要保护的已登记挂位（position_ids）")
+    else:
+        bad = False
+        for item in raw_ids:
+            if isinstance(item, bool) or not isinstance(item, int):
+                errors.append("position_ids 必须是已登记挂位 id 的整数数组")
+                bad = True
+                break
+            ids.append(int(item))
+        if not bad:
+            ids = sorted(set(ids))
+            if len(ids) > MAX_SCHEDULE_POSITIONS:
+                errors.append(f"一次排帘的挂位数量不能超过 {MAX_SCHEDULE_POSITIONS} 个")
+
+    mc = data.get("max_closes")
+    max_closes: int | None = None
+    if isinstance(mc, bool):
+        errors.append("本班最多合帘次数 max_closes 必须是 ≥ 0 的整数")
+    elif isinstance(mc, int):
+        max_closes = mc
+    elif isinstance(mc, float) and mc.is_integer():
+        max_closes = int(mc)
+    else:
+        errors.append("本班最多合帘次数 max_closes 必须是 ≥ 0 的整数")
+    if max_closes is not None and max_closes < 0:
+        errors.append("本班最多合帘次数 max_closes 必须 ≥ 0")
+        max_closes = None
+
+    min_open: float | None = None
+    try:
+        min_open = _finite_number(data.get("min_open_seconds"), "min_open_seconds")
+        if min_open < 0:
+            raise ValueError("开帘后至少间隔 min_open_seconds 必须 ≥ 0")
+    except ValueError as exc:
+        errors.append(str(exc))
+        min_open = None
+
+    return ids, max_closes, min_open, errors
+
+
+def _interval_payload(start: float, end: float, covers: list[str]) -> dict[str, Any]:
+    return {
+        "start": round(start, 6),
+        "end": round(end, 6),
+        "start_label": format_clock(start),
+        "end_label": format_clock(end),
+        "duration": round(end - start, 6),
+        "duration_label": format_duration(end - start),
+        "covers": covers,
+    }
+
+
+@bp.post("/api/schedule")
+def make_schedule():
+    """生成排帘表：覆盖所选挂位余下的所有直晒，剩余合帘总时长最短。
+
+    排不出时返回 409 与冲突说明（同样存档，便于展示前核对）。
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _fail("请求体必须是 JSON 对象", status=400)
+
+    ids, max_closes, min_open, errors = _parse_schedule_request(data)
+    if errors:
+        return _fail("排帘参数校验未通过", status=400, errors=errors)
+
+    conn = db.connect()
+    try:
+        active = _active_context(conn)
+        t_first, t_end = _shift_range(active)
+        now_errors: list[str] = []
+        now = _parse_now_in_shift(data, t_first, t_end, now_errors)
+        if now_errors:
+            return _fail("排帘参数校验未通过", status=400, errors=now_errors)
+
+        all_positions = {p["id"]: p for p in db.list_positions(conn)}
+        missing = [i for i in ids if i not in all_positions]
+        if missing:
+            return _fail(f"挂位不存在或已不在登记中：id {missing}", status=404)
+        selected = [all_positions[i] for i in ids]
+
+        # 各挂位按现行实测的直晒时段 -> 并集（只覆盖所选挂位）。
+        per_position = []
+        for pos in selected:
+            check = _position_check(conn, pos, active)
+            per_position.append(
+                {"id": pos["id"], "name": pos["name"], "periods": check["periods"]}
+            )
+        sun = [
+            (p["start"], p["end"]) for pp in per_position for p in pp["periods"]
+        ]
+
+        events = db.list_events(conn)
+        state = scheduler.derive_curtain_state(events, now)
+        used = state["used_closes"]
+        remaining = max(0, max_closes - used)
+
+        plan = scheduler.plan_curtain(
+            sun_intervals=sun,
+            now=now,
+            t_end=t_end,
+            closed_now=state["closed_now"],
+            last_open_t=state["last_open_t"],
+            min_open=min_open,
+            closes_remaining=remaining,
+        )
+
+        # 丰富结果：动作加时刻标签；合帘区间标注覆盖哪些挂位。
+        def covers_of(cs: float, ce: float) -> list[str]:
+            names = []
+            for pp in per_position:
+                if any(
+                    p["start"] < ce - TIME_EPS and p["end"] > cs + TIME_EPS
+                    for p in pp["periods"]
+                ):
+                    names.append(pp["name"])
+            return names
+
+        result: dict[str, Any] = {
+            **plan,
+            "meas_version": int(active["set"]["version"]),
+            "now_label": format_clock(now),
+            "t_end_label": format_clock(t_end),
+            "range": {
+                "start": t_first,
+                "end": t_end,
+                "start_label": format_clock(t_first),
+                "end_label": format_clock(t_end),
+            },
+            "actions": [
+                {**a, "t_label": format_clock(a["t"])} for a in plan.get("actions", [])
+            ],
+            "closed_intervals": [
+                _interval_payload(cs, ce, covers_of(cs, ce))
+                for cs, ce in plan.get("closed_intervals", [])
+            ],
+            "total_closed_label": format_duration(plan.get("total_closed_seconds", 0.0)),
+            "sun_intervals": [
+                {
+                    "start": s,
+                    "end": e,
+                    "start_label": format_clock(s),
+                    "end_label": format_clock(e),
+                    "duration_label": format_duration(e - s),
+                }
+                for s, e in plan.get("sun_intervals", [])
+            ],
+            "positions": [
+                {"id": pp["id"], "name": pp["name"], "periods": pp["periods"]}
+                for pp in per_position
+            ],
+            "max_closes": max_closes,
+            "used_closes": used,
+            "closes_remaining_before": remaining,
+            "closes_remaining_after": remaining - plan.get("closes_planned", 0),
+            "min_open_seconds": min_open,
+            "min_open_label": format_duration(min_open),
+            "derived": _derived_state_payload(events, now),
+        }
+        if plan["feasible"]:
+            result["message"] = (
+                f"排帘完成：{len(plan['closed_intervals'])} 段合帘，"
+                f"剩余合帘总时长 {result['total_closed_label']}，"
+                f"新用合帘 {plan['closes_planned']} 次"
+                f"（已用 {used}/上限 {max_closes}）。"
+            )
+        else:
+            result["message"] = "排不出：" + "；".join(plan["conflicts"])
+
+        schedule_id = db.insert_schedule(
+            conn,
+            meas_version=int(active["set"]["version"]),
+            events_last_id=events[-1]["id"] if events else 0,
+            now_t=now,
+            max_closes=max_closes,
+            min_open_seconds=min_open,
+            position_ids=ids,
+            feasible=bool(plan["feasible"]),
+            result_json=json.dumps(result, ensure_ascii=False),
+        )
+        logger.info(
+            "排帘 #%s：%s，挂位 %s，now=%s，新用合帘 %s 次",
+            schedule_id,
+            "可行" if plan["feasible"] else "冲突",
+            ids,
+            format_clock(now),
+            plan.get("closes_planned", "-"),
+        )
+
+        body = {
+            "schedule_id": schedule_id,
+            "meas_version": int(active["set"]["version"]),
+            "events_last_id": events[-1]["id"] if events else 0,
+            "result": result,
+        }
+        if plan["feasible"]:
+            return _ok(body)
+        return jsonify({"ok": False, "code": "SCHEDULE_CONFLICT", **body}), 409
+    finally:
+        conn.close()
+
+
+def _schedule_payload(conn, row: dict[str, Any]) -> dict[str, Any]:
+    active = _active_context(conn)
+    cur_version = int(active["set"]["version"])
+    cur_events_last = db.last_event_id(conn)
+    stale_reasons: list[str] = []
+    if int(row["meas_version"]) != cur_version:
+        stale_reasons.append(
+            f"实测依据已从 v{row['meas_version']} 变为 v{cur_version}"
+        )
+    if int(row["events_last_id"]) != cur_events_last:
+        stale_reasons.append("实际开合记录在排表后有更新")
+    try:
+        result = json.loads(row["result_json"])
+    except (ValueError, TypeError):
+        result = {}
+    position_ids = json.loads(row["position_ids"])
+    names = {
+        p["id"]: p["name"] for p in db.list_positions(conn) if p["id"] in position_ids
+    }
+    return {
+        "id": row["id"],
+        "created_at": row["created_at"],
+        "meas_version": row["meas_version"],
+        "events_last_id": row["events_last_id"],
+        "now_t": row["now_t"],
+        "now_label": format_clock(row["now_t"]),
+        "max_closes": row["max_closes"],
+        "min_open_seconds": row["min_open_seconds"],
+        "position_ids": position_ids,
+        "position_names": [names.get(i, f"#{i}") for i in position_ids],
+        "feasible": bool(row["feasible"]),
+        "result": result,
+        "stale": bool(stale_reasons),
+        "stale_reasons": stale_reasons,
+    }
+
+
+@bp.get("/api/schedule")
+def latest_schedule():
+    """最新一份排帘表及其“待重排”核对（展示前核对实测与开合记录）。"""
+    conn = db.connect()
+    try:
+        active = _active_context(conn)
+        row = db.get_latest_schedule(conn)
+        basis = {
+            "meas_version": int(active["set"]["version"]),
+            "events_last_id": db.last_event_id(conn),
+            "schedules_total": db.count_schedules(conn),
+        }
+        if row is None:
+            return _ok({"schedule": None, "basis": basis})
+        return _ok({"schedule": _schedule_payload(conn, row), "basis": basis})
     finally:
         conn.close()
 

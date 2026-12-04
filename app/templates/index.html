@@ -13,7 +13,7 @@
       <span class="brand-mark" aria-hidden="true">☀</span>
       <div>
         <h1>单面展墙 · 窗光直晒核对页</h1>
-        <p class="subtitle">矩形光斑匀速移动模型 · 框选挂位 · 直晒时段核对 · 实测校正</p>
+        <p class="subtitle">矩形光斑匀速移动模型 · 框选挂位 · 直晒时段核对 · 实测校正 · 值班排帘</p>
       </div>
     </div>
     <div class="version-badge" id="versionBadge" title="当前所有核对与清单使用的现行实测版本">
@@ -120,6 +120,59 @@
         <div class="msg" id="registerMsg" role="status" aria-live="polite"></div>
       </section>
 
+      <section class="card card-schedule" id="scheduleCard">
+        <div class="card-head">
+          <h2>值班排帘 <span class="muted">（挡住直晒，其余时间留自然光）</span></h2>
+          <span class="count-badge" id="scheduleStateBadge">–</span>
+        </div>
+
+        <div class="sched-grid">
+          <label>当前时刻
+            <input type="time" step="1" id="schedNow" />
+          </label>
+          <label>本班最多合帘（次）
+            <input type="number" id="schedMaxCloses" min="0" max="99" step="1" value="3" />
+          </label>
+          <label>开帘后至少（分钟）才能再合帘
+            <input type="number" id="schedMinOpen" min="0" max="600" step="1" value="10" />
+          </label>
+        </div>
+
+        <div class="protect-head">选择要保护的已登记挂位：</div>
+        <div id="protectList" class="protect-list">
+          <p class="placeholder">加载中…</p>
+        </div>
+
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" id="makeScheduleBtn">生成排帘表</button>
+        </div>
+        <div class="msg" id="scheduleMsg" role="status" aria-live="polite"></div>
+        <div id="scheduleResult" class="schedule-result"></div>
+
+        <div class="saved-schedule" id="savedSchedule"></div>
+        <p class="hint">
+          班从首测点开始、帘已开、可立即合帘；按现行实测排到末测点。
+          排表后若实测被校正或开合记录有更新，旧表会在「最新排帘表」处标为<b>待重排</b>。
+        </p>
+      </section>
+
+      <section class="card" id="eventsCard">
+        <div class="card-head">
+          <h2>实际开合记录 <span class="muted">（按时序登记，续排自动照扣）</span></h2>
+        </div>
+        <div class="event-input-row">
+          <label>时刻
+            <input type="time" step="1" id="eventTime" />
+          </label>
+          <button type="button" class="btn btn-warn" id="recordCloseBtn">记合帘</button>
+          <button type="button" class="btn btn-secondary" id="recordOpenBtn">记开帘</button>
+          <button type="button" class="btn btn-ghost" id="clearEventsBtn" title="清空全部开合记录（换班/演示重置）">清空</button>
+        </div>
+        <div class="msg" id="eventMsg" role="status" aria-live="polite"></div>
+        <div class="curtain-state" id="curtainState"></div>
+        <div id="eventList" class="event-list"></div>
+      </section>
+
       <section class="card card-tomove" id="tomoveCard">
         <div class="card-head">
           <h2>待挪清单 <span class="muted" id="tomoveVersion"></span></h2>
@@ -139,7 +192,8 @@
 
   <footer class="footer">
     <span>核对模型：相邻测点间对光斑左上角做匀速线性插值 · 仅核对首末测点区间 · 矩形严格相交（正面积），擦边不计</span>
-    <span>数据：SQLite（实测集版本 + 测点 + 挂位）· Flask · Docker Compose</span>
+    <span>排帘：覆盖所选挂位余下全部直晒 · 合帘次数与开帘间隔受约束 · 剩余合帘总时长最短</span>
+    <span>数据：SQLite（实测集版本 + 测点 + 挂位 + 开合记录 + 排帘表）· Flask · Docker Compose</span>
   </footer>
 
   <script src="/static/app.js"></script>

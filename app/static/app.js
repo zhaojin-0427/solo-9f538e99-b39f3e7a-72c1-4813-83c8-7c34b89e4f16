@@ -640,14 +640,252 @@ $("tomoveList").addEventListener("click", handleListClick);
 $("positionList").addEventListener("click", handleListClick);
 
 /* ------------------------------------------------------------------ */
+/* 值班排帘 + 实际开合记录                                              */
+/* ------------------------------------------------------------------ */
+
+let protectSelected = new Set();   // 排帘勾选的挂位 id
+let protectTouched = false;        // 用户手动改动后不再自动跟随待挪集合
+let curtainEvents = [];            // 实际开合记录
+let savedSchedule = null;          // 最新排帘表（含待重排状态）
+
+function schedParams() {
+  const now = $("schedNow").value;
+  const maxCloses = parseInt($("schedMaxCloses").value, 10);
+  const minOpenMin = Number($("schedMinOpen").value);
+  return {
+    position_ids: Array.from(protectSelected).sort((a, b) => a - b),
+    now,
+    max_closes: Number.isInteger(maxCloses) ? maxCloses : -1,
+    min_open_seconds: Number.isFinite(minOpenMin) ? minOpenMin * 60 : -1,
+  };
+}
+
+function renderProtectList() {
+  const box = $("protectList");
+  if (!positions.length) {
+    box.innerHTML = '<p class="placeholder">还没有已登记挂位。</p>';
+    return;
+  }
+  box.innerHTML = positions.map((p) => {
+    const checked = protectSelected.has(p.id) ? "checked" : "";
+    const tag = p.sunlit
+      ? `<span class="tag tag-move">有直晒 ${esc(p.total_sun_label)}</span>`
+      : '<span class="tag tag-safe">全程不晒</span>';
+    return `<label class="protect-item" data-id="${p.id}">
+      <input type="checkbox" ${checked} data-id="${p.id}" />
+      <span class="protect-name">${esc(p.name)}</span>${tag}
+    </label>`;
+  }).join("");
+}
+
+$("protectList").addEventListener("change", (e) => {
+  const cb = e.target.closest('input[type="checkbox"]');
+  if (!cb) return;
+  protectTouched = true;
+  const id = Number(cb.dataset.id);
+  if (cb.checked) protectSelected.add(id);
+  else protectSelected.delete(id);
+});
+
+function actionRowHtml(a) {
+  const cls = a.action === "close" ? "act-close" : "act-open";
+  const label = a.action === "close" ? "合帘" : "开帘";
+  return `<li class="${cls}"><span class="act-time">${esc(a.t_label)}</span>
+    <span class="act-label">${label}</span>
+    <span class="act-note">${esc(a.note || "")}</span></li>`;
+}
+
+function renderScheduleResult(result, stale) {
+  const box = $("scheduleResult");
+  if (!result) { box.innerHTML = ""; return; }
+  const staleBanner = stale
+    ? `<div class="stale-banner">⚠ 待重排：${esc(stale.join("；"))}，本表仅作历史参考。</div>`
+    : "";
+  if (!result.feasible) {
+    box.innerHTML = `${staleBanner}
+      <div class="result-sun">
+        <div class="result-title">⛔ 排不出（冲突）</div>
+        <ul class="conflict-list">${(result.conflicts || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+        <div class="result-foot">可调整合帘次数上限 / 开帘间隔，或先处理当前帘态后重新生成。</div>
+      </div>`;
+    return;
+  }
+  const ivs = result.closed_intervals || [];
+  const ivHtml = ivs.length
+    ? `<ul class="mini-periods">${ivs.map((iv) =>
+        `<li><span class="p-range">合帘 ${esc(iv.start_label)} – ${esc(iv.end_label)}</span>
+         <span class="p-dur">${esc(iv.duration_label)}${iv.covers && iv.covers.length
+           ? " · 护 " + esc(iv.covers.join("、")) : ""}</span></li>`).join("")}</ul>`
+    : '<div class="result-foot">余下班次无直晒，无需合帘。</div>';
+  box.innerHTML = `${staleBanner}
+    <div class="result-safe">
+      <div class="result-title">✅ 排帘完成（按现行实测 v${esc(result.meas_version ?? "")}）</div>
+      <div>剩余合帘总时长 <b>${esc(result.total_closed_label)}</b> ·
+        合帘次数：已用 ${result.used_closes} + 计划 ${result.closes_planned} ≤ 上限 ${result.max_closes}
+        （排后剩余 ${result.closes_remaining_after} 次）</div>
+      ${ivHtml}
+      <div class="result-foot">动作时序：</div>
+      <ul class="timeline">${(result.actions || []).map(actionRowHtml).join("")}</ul>
+    </div>`;
+}
+
+async function makeSchedule() {
+  const msgEl = $("scheduleMsg");
+  const payload = schedParams();
+  if (!payload.position_ids.length) {
+    setMsg(msgEl, "err", "请先勾选至少一个要保护的已登记挂位。");
+    return;
+  }
+  if (!payload.now) {
+    setMsg(msgEl, "err", "请填写当前时刻。");
+    return;
+  }
+  if (payload.max_closes < 0) {
+    setMsg(msgEl, "err", "本班最多合帘次数必须是 ≥ 0 的整数。");
+    return;
+  }
+  if (payload.min_open_seconds < 0) {
+    setMsg(msgEl, "err", "开帘间隔必须 ≥ 0。");
+    return;
+  }
+  const btn = $("makeScheduleBtn");
+  btn.disabled = true;
+  setMsg(msgEl, "info", "正在按现行实测排帘…");
+  try {
+    const r = await api("/api/schedule", { method: "POST", body: JSON.stringify(payload) });
+    setMsg(msgEl, "ok", r.result.message);
+    await refreshSavedSchedule();
+  } catch (err) {
+    if (err.status === 409 && err.body && err.body.result) {
+      setMsg(msgEl, "err", err.body.result.message || "排不出（冲突）");
+      await refreshSavedSchedule();
+    } else {
+      const details = err.body && Array.isArray(err.body.errors) ? "\n· " + err.body.errors.join("\n· ") : "";
+      setMsg(msgEl, "err", `排帘失败：${err.message}${details}`);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("makeScheduleBtn").addEventListener("click", makeSchedule);
+
+async function refreshSavedSchedule() {
+  const box = $("savedSchedule");
+  try {
+    const r = await api("/api/schedule");
+    savedSchedule = r.schedule;
+    if (!r.schedule) {
+      box.innerHTML = '<div class="saved-head muted">最新排帘表：还没有生成过。</div>';
+      renderScheduleResult(null);
+      const sb0 = $("scheduleStateBadge");
+      sb0.textContent = "–";
+      sb0.className = "count-badge";
+      return;
+    }
+    const s = r.schedule;
+    const headCls = s.stale ? "saved-head stale" : "saved-head fresh";
+    const badge = s.stale ? "⚠ 待重排" : "✓ 依据未变";
+    box.innerHTML = `
+      <div class="${headCls}">
+        最新排帘表 #${s.id}（${esc(s.created_at)} · 依据实测 v${s.meas_version} ·
+        ${esc(s.now_label)} 起 · 保护 ${esc(s.position_names.join("、"))}）
+        <span class="stale-tag">${badge}${s.stale ? "：" + esc(s.stale_reasons.join("；")) : ""}</span>
+      </div>`;
+    renderScheduleResult(s.result, s.stale ? s.stale_reasons : null);
+    const sb = $("scheduleStateBadge");
+    sb.textContent = s.stale ? "待重排" : (s.feasible ? "有效" : "冲突");
+    sb.className = `count-badge ${s.stale ? "warn" : (s.feasible ? "ok" : "danger")}`;
+  } catch (err) {
+    box.innerHTML = `<div class="saved-head muted">排帘表状态读取失败：${esc(err.message)}</div>`;
+  }
+}
+
+function renderEvents() {
+  const box = $("eventList");
+  if (!curtainEvents.length) {
+    box.innerHTML = '<p class="placeholder">尚无记录。班首帘已开，可立即合帘；第一条须记「合帘」。</p>';
+  } else {
+    box.innerHTML = `<ul class="timeline">${curtainEvents.map((e) =>
+      `<li class="${e.action === "close" ? "act-close" : "act-open"}">
+        <span class="act-time">${esc(e.t_label)}</span>
+        <span class="act-label">${esc(e.action_label)}</span>
+        <span class="act-note">#${e.id}</span></li>`).join("")}</ul>`;
+  }
+}
+
+async function refreshEvents() {
+  try {
+    const now = $("schedNow").value;
+    const r = await api("/api/curtain/events" + (now ? `?now=${encodeURIComponent(now)}` : ""));
+    curtainEvents = r.events;
+    renderEvents();
+    const st = $("curtainState");
+    if (r.derived) {
+      const d = r.derived;
+      st.innerHTML = `按当前时刻 <b>${esc(d.now_label)}</b> 推导：帘为<b>${esc(d.state_label)}</b> ·
+        最近开帘 ${esc(d.last_open_label)} · 已用合帘 <b>${d.used_closes}</b> 次`;
+    } else {
+      st.textContent = `共 ${curtainEvents.length} 条记录，已用合帘 ${r.used_closes_total} 次。`;
+    }
+  } catch (err) {
+    $("curtainState").textContent = `开合记录读取失败：${err.message}`;
+  }
+}
+
+async function recordEvent(action) {
+  const msgEl = $("eventMsg");
+  const t = $("eventTime").value;
+  if (!t) {
+    setMsg(msgEl, "err", "请先填写实际开合的时刻。");
+    return;
+  }
+  try {
+    const r = await api("/api/curtain/events", {
+      method: "POST",
+      body: JSON.stringify({ t, action }),
+    });
+    setMsg(msgEl, "ok", r.message);
+    await refreshEvents();
+    await refreshSavedSchedule();   // 依据变了，旧表可能转为待重排
+  } catch (err) {
+    setMsg(msgEl, "err", `登记失败：${err.message}`);
+  }
+}
+
+$("recordCloseBtn").addEventListener("click", () => recordEvent("close"));
+$("recordOpenBtn").addEventListener("click", () => recordEvent("open"));
+$("clearEventsBtn").addEventListener("click", async () => {
+  if (!curtainEvents.length) return;
+  if (!window.confirm("确定清空全部实际开合记录？（用于换班/演示重置，已有排帘表将转为待重排）")) return;
+  try {
+    const r = await api("/api/curtain/events", { method: "DELETE" });
+    setMsg($("eventMsg"), "ok", r.message);
+    await refreshEvents();
+    await refreshSavedSchedule();
+  } catch (err) {
+    setMsg($("eventMsg"), "err", `清空失败：${err.message}`);
+  }
+});
+$("schedNow").addEventListener("change", refreshEvents);
+
+/* ------------------------------------------------------------------ */
 /* 数据加载                                                            */
 /* ------------------------------------------------------------------ */
 
 async function loadPositions() {
   const r = await api("/api/positions");
   positions = r.positions;
+  if (!protectTouched) {
+    // 用户未手动改动前：勾选自动跟随“当前有直晒、需要保护”的挂位。
+    protectSelected = new Set(positions.filter((p) => p.sunlit).map((p) => p.id));
+  } else {
+    const known = new Set(positions.map((p) => p.id));
+    protectSelected.forEach((id) => { if (!known.has(id)) protectSelected.delete(id); });
+  }
   renderLists();
   renderPositionsLayer();
+  renderProtectList();
 }
 
 async function loadState() {
@@ -658,7 +896,10 @@ async function loadState() {
   $("versionBadge").title = "点击刷新现行实测与清单";
   fillMeasureForm(state);
   renderWall();
+  if (!$("schedNow").value) $("schedNow").value = state.range.start_label;
+  if (!$("eventTime").value) $("eventTime").value = state.range.start_label;
   await loadPositions();
+  await Promise.all([refreshEvents(), refreshSavedSchedule()]);
   if (trial) runCheck();
 }
 

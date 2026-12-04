@@ -1,4 +1,4 @@
-"""SQLite 持久层：实测校正集（含历史版本）与已登记挂位。
+"""SQLite 持久层：实测校正集（含历史版本）、已登记挂位、实际开合记录与排帘表。
 
 并发策略
 --------
@@ -6,10 +6,14 @@
   提交期间其他窗口的查询仍能读到上一份已提交的现行实测，不会被写锁阻塞。
 * 校正采用“整组插入新实测集 -> 切换 active 标记 -> 提交”的单事务；
   任何校验失败或异常都不会留下半套数据，现行实测原样保留。
+* 开合记录与排帘表都是单行 INSERT（autocommit 下各自成事务），
+  排帘结果只是把当时所用依据（实测版本 + 开合记录最大 id）一并存档，
+  是否“待重排”在读取时按当前依据实时派生，不需要回写状态。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from typing import Any
@@ -61,12 +65,37 @@ CREATE TABLE IF NOT EXISTS positions (
     created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now','localtime'))
 );
 
+-- 值班员按时序记下的实际开合（事实记录，只增不改；action 受交替约束，由路由层校验）
+CREATE TABLE IF NOT EXISTS curtain_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    t           REAL    NOT NULL,
+    action      TEXT    NOT NULL CHECK (action IN ('open', 'close')),
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now','localtime'))
+);
+
+-- 每次生成的排帘表（含排不出时的冲突说明），连同所用依据一起存档；
+-- 依据（实测版本 / 开合记录）之后发生变化时，该表在读取时被标为“待重排”。
+CREATE TABLE IF NOT EXISTS schedules (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now','localtime')),
+    meas_version     INTEGER NOT NULL,
+    events_last_id   INTEGER NOT NULL DEFAULT 0,
+    now_t            REAL    NOT NULL,
+    max_closes       INTEGER NOT NULL CHECK (max_closes >= 0),
+    min_open_seconds REAL    NOT NULL CHECK (min_open_seconds >= 0),
+    position_ids     TEXT    NOT NULL,
+    feasible         INTEGER NOT NULL CHECK (feasible IN (0, 1)),
+    result_json      TEXT    NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_measurement_points_set
     ON measurement_points(set_id, seq);
 CREATE INDEX IF NOT EXISTS idx_measurement_sets_active
     ON measurement_sets(is_active);
 CREATE INDEX IF NOT EXISTS idx_positions_version
     ON positions(meas_version);
+CREATE INDEX IF NOT EXISTS idx_curtain_events_t
+    ON curtain_events(t, id);
 """
 
 # 初始演示实测（v1）：400×260cm 展墙，120×80cm 光斑，
@@ -268,6 +297,126 @@ def insert_correction(
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+# --------------------------------------------------------------------------- #
+# 实际开合记录
+# --------------------------------------------------------------------------- #
+
+
+def list_events(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """全部实际开合记录，按 (时刻, id) 升序（即登记时序）。"""
+    rows = conn.execute(
+        "SELECT id, t, action, created_at FROM curtain_events ORDER BY t ASC, id ASC"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def last_event_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM curtain_events").fetchone()
+    return int(row["m"])
+
+
+def insert_event(conn: sqlite3.Connection, t: float, action: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO curtain_events (t, action) VALUES (?, ?)",
+        (t, action),
+    )
+    return int(cur.lastrowid)
+
+
+def append_event_checked(
+    conn: sqlite3.Connection, t: float, action: str
+) -> int:
+    """在单个 IMMEDIATE 事务内校验交替/时序并追加开合记录。
+
+    校验失败抛 ``ValueError``（消息面向值班员）；任何异常都会回滚，
+    避免双击/并发下出现两条相同动作导致合帘次数重复统计。
+    """
+    from .geom import format_clock  # 局部导入，避免模块级循环依赖
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        last = conn.execute(
+            "SELECT t, action FROM curtain_events ORDER BY t DESC, id DESC LIMIT 1"
+        ).fetchone()
+        expected = "close" if (last is None or last["action"] == "open") else "open"
+        if action != expected:
+            cur = "开" if expected == "close" else "合"
+            want = "合帘" if expected == "close" else "开帘"
+            raise ValueError(
+                f"帘当前已是{cur}态，下一条应记「{want}」；开合记录须按时序交替登记"
+            )
+        if last is not None and t <= float(last["t"]) + 1e-6:
+            raise ValueError(
+                f"时刻须晚于上一条记录（{format_clock(last['t'])} "
+                f"{'合帘' if last['action'] == 'close' else '开帘'}），请按时序登记"
+            )
+        cur = conn.execute(
+            "INSERT INTO curtain_events (t, action) VALUES (?, ?)",
+            (t, action),
+        )
+        conn.execute("COMMIT")
+        return int(cur.lastrowid)
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def clear_events(conn: sqlite3.Connection) -> int:
+    """清空全部开合记录（演示/换班重置用）。返回删除条数。"""
+    cur = conn.execute("DELETE FROM curtain_events")
+    return int(cur.rowcount)
+
+
+# --------------------------------------------------------------------------- #
+# 排帘表
+# --------------------------------------------------------------------------- #
+
+
+def insert_schedule(
+    conn: sqlite3.Connection,
+    *,
+    meas_version: int,
+    events_last_id: int,
+    now_t: float,
+    max_closes: int,
+    min_open_seconds: float,
+    position_ids: list[int],
+    feasible: bool,
+    result_json: str,
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO schedules
+            (meas_version, events_last_id, now_t, max_closes, min_open_seconds,
+             position_ids, feasible, result_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            meas_version,
+            events_last_id,
+            now_t,
+            max_closes,
+            min_open_seconds,
+            json.dumps(list(position_ids), ensure_ascii=False),
+            1 if feasible else 0,
+            result_json,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def get_latest_schedule(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM schedules ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def count_schedules(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COUNT(*) AS c FROM schedules").fetchone()
+    return int(row["c"])
 
 
 if __name__ == "__main__":
